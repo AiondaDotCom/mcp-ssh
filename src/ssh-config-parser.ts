@@ -4,15 +4,15 @@
  */
 import { homedir } from 'node:os';
 import { readFile, stat } from 'node:fs/promises';
-import { dirname, isAbsolute, join, resolve, win32 } from 'node:path';
+import { join } from 'node:path';
 import { existsSync } from 'node:fs';
-import { glob } from 'glob';
 import SSHConfig from 'ssh-config';
 
 import { debugLog, isWindows } from './platform.js';
 import { configValueTokens, configValueToString, hostMatchesAlias } from './config-values.js';
 import type { ConfigValue } from './config-values.js';
-import { topLevelIncludePaths } from './include-lines.js';
+import { includeLines, matchesHostPatterns } from './include-lines.js';
+import { listMatches, resolveIncludePattern } from './include-paths.js';
 import type { HostInfo } from './types.js';
 
 /** Shape of a parsed ssh-config line, narrowed to what we consume. */
@@ -28,6 +28,15 @@ const LINE_TYPE_COMMENT = 2;
 
 /** Upper bound on files pulled in through Include, as a guard against pathological nesting. */
 const MAX_INCLUDE_FILES = 64;
+
+/** State shared by one walk through a config file and everything it includes. */
+interface IncludeWalk {
+  /** The user's main config. Relative Include paths start in its directory. */
+  root: string;
+  /** Files currently being read, from the root down. Breaks Include cycles. */
+  active: Set<string>;
+  filesRead: number;
+}
 
 export class SSHConfigParser {
   configPath: string;
@@ -53,57 +62,94 @@ export class SSHConfigParser {
   }
 
   /**
-   * `visited` breaks Include cycles: a config that includes itself, directly or
-   * through another file, would otherwise recurse until the stack blows. The
-   * depth cap is a second belt for pathological but acyclic nesting.
+   * Hosts of a config file and its includes, in the order ssh reads them: the
+   * first block that matches an alias wins, for its password too.
+   *
+   * An Include inside a block only applies to that block's hosts, so any other
+   * host found there is dropped. ssh would not use those settings for it.
    */
   async processIncludeDirectives(
     configPath: string,
-    visited = new Set<string>(),
+    walk: IncludeWalk = { root: configPath, active: new Set(), filesRead: 0 },
   ): Promise<HostInfo[]> {
-    if (visited.has(configPath) || visited.size >= MAX_INCLUDE_FILES) return [];
-    visited.add(configPath);
+    if (walk.active.has(configPath) || walk.filesRead >= MAX_INCLUDE_FILES) return [];
+    walk.active.add(configPath);
+    walk.filesRead++;
     try {
-      // Windows editors may write a byte order mark. ssh-config ignores it, but the
-      // Include scan would miss the first line, so remove it for both.
-      const content = (await readFile(configPath, 'utf-8')).replace(/^\uFEFF/, '');
+      const content = await this.readConfigFile(configPath);
       const config = SSHConfig.parse(content) as unknown as ConfigLine[];
+      const includes = includeLines(content);
       const hosts: HostInfo[] = [];
 
-      for (const pattern of topLevelIncludePaths(content)) {
-        for (const includePath of this.expandIncludePath(pattern, configPath)) {
-          const includeHosts = await this.processIncludeDirectives(includePath, visited);
-          hosts.push(...includeHosts);
+      const addIncludesUpTo = async (block: number): Promise<void> => {
+        while (includes[0] && includes[0].block <= block) {
+          const include = includes.shift()!;
+          for (const pattern of include.paths) {
+            for (const includePath of this.expandIncludePath(pattern, walk.root)) {
+              const found = await this.processIncludeDirectives(includePath, walk);
+              addNewHosts(hosts, restrictToPatterns(found, include.hosts));
+            }
+          }
         }
+      };
+
+      let block = 0;
+      await addIncludesUpTo(block);
+      for (const section of config) {
+        if (!/^(?:host|match)$/i.test(section.param ?? '')) continue;
+        hosts.push(...this.extractHostsFromConfig([section], configPath));
+        await addIncludesUpTo(++block);
       }
-
-      // Add hosts from the current config file
-      hosts.push(...this.extractHostsFromConfig(config, configPath));
-
+      // In case the two parsers count blocks differently: later is safer than lost.
+      await addIncludesUpTo(Infinity);
       return hosts;
     } catch (error) {
       debugLog(`Error processing config file ${configPath}: ${errorMessage(error)}\n`);
       return [];
+    } finally {
+      walk.active.delete(configPath);
     }
   }
 
-  expandIncludePath(includePath: string, baseConfigPath: string): string[] {
-    // Handle tilde expansion
-    if (/^~(?=[\\/])/.test(includePath)) {
-      includePath = includePath.replace(/^~/, homedir());
-    }
-
-    // Handle relative paths. Both checks are needed: a Windows drive-letter or
-    // UNC path is absolute even when this runs on POSIX.
-    if (!isAbsolute(includePath) && !win32.isAbsolute(includePath)) {
-      includePath = resolve(dirname(baseConfigPath), includePath);
-    }
-
-    try {
-      if (includePath.includes('*') || includePath.includes('?')) {
-        return glob.sync(includePath).filter(path => existsSync(path));
+  /**
+   * Absolute patterns of every file the config includes, directly or through
+   * another file, whatever block the Include stands in and whether or not the
+   * file exists yet. Used to protect those files from being overwritten.
+   */
+  async collectIncludePatterns(): Promise<string[]> {
+    const patterns = new Set<string>();
+    const files = new Set([this.configPath]);
+    // A Set also visits entries added while it is iterated.
+    for (const file of files) {
+      let content: string;
+      try {
+        content = await this.readConfigFile(file);
+      } catch {
+        continue; // Missing or unreadable: ssh reads nothing from it either.
       }
-      return existsSync(includePath) ? [includePath] : [];
+      for (const path of includeLines(content).flatMap(include => include.paths)) {
+        const pattern = resolveIncludePattern(path, this.configPath, true);
+        if (!pattern) continue;
+        patterns.add(pattern);
+        for (const match of listMatches(pattern)) files.add(match);
+      }
+    }
+    return [...patterns];
+  }
+
+  /**
+   * Windows editors may write a byte order mark. ssh-config ignores it, but the
+   * Include scan would miss the first line, so remove it for both.
+   */
+  private async readConfigFile(path: string): Promise<string> {
+    return (await readFile(path, 'utf-8')).replace(/^\uFEFF/, '');
+  }
+
+  /** Existing files an Include path names, in the order ssh reads them. */
+  expandIncludePath(includePath: string, rootConfigPath: string): string[] {
+    try {
+      const pattern = resolveIncludePattern(includePath, rootConfigPath);
+      return pattern ? listMatches(pattern).filter(path => existsSync(path)) : [];
     } catch (error) {
       debugLog(`Error expanding include path ${includePath}: ${errorMessage(error)}\n`);
       return [];
@@ -246,6 +292,23 @@ export class SSHConfigParser {
 
     return allHosts;
   }
+}
+
+/** Keep only the aliases an enclosing block applies to, and drop hosts left without one. */
+function restrictToPatterns(hosts: HostInfo[], patterns: string[]): HostInfo[] {
+  return hosts.flatMap(host => {
+    // extractHostsFromConfig always sets the alias list.
+    const aliases = host.aliases!.filter(alias => matchesHostPatterns(alias, patterns));
+    const alias = aliases.find(name => !name.startsWith('!'));
+    return alias ? [{ ...host, alias, aliases }] : [];
+  });
+}
+
+/** Append hosts, except blocks already listed because their file is included twice. */
+function addNewHosts(hosts: HostInfo[], found: HostInfo[]): void {
+  const key = (host: HostInfo): string => JSON.stringify([host.configFile, host.aliases]);
+  const known = new Set(hosts.map(key));
+  hosts.push(...found.filter(host => !known.has(key(host))));
 }
 
 function errorMessage(error: unknown): string {

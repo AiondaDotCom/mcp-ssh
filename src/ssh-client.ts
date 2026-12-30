@@ -12,14 +12,16 @@
 import { spawn as nodeSpawn, execFile } from 'node:child_process';
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { promisify } from 'node:util';
-import { realpathSync, readlinkSync, mkdtempSync, rmSync } from 'node:fs';
+import { realpathSync, readdirSync, readlinkSync, mkdtempSync, rmSync } from 'node:fs';
+import type { Dirent } from 'node:fs';
 import { writeFile, chmod } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { join, resolve, sep, dirname } from 'node:path';
+import { basename, join, resolve, sep, dirname } from 'node:path';
 
 import { SSHConfigParser } from './ssh-config-parser.js';
 import { hostMatchesAlias } from './config-values.js';
-import { debugLog, isWindows, isCaseSensitiveFs, SSH_BIN, SCP_BIN } from './platform.js';
+import { foldPath, listMatches, matchesName, splitPattern } from './include-paths.js';
+import { debugLog, isWindows, SSH_BIN, SCP_BIN } from './platform.js';
 import type {
   BatchResult,
   CommandResult,
@@ -141,30 +143,57 @@ export class SSHClient {
    * backing up one's own config to a configured host.
    */
   _assertNotSshDirectory(localPath: string): void {
-    const sshDir = join(homedir(), '.ssh');
-    // resolve() makes it absolute and collapses '..'; realpath resolves symlinks
-    // on whatever part of the path already exists, so a link into ~/.ssh cannot
-    // launder the destination.
-    // Expand a leading '~' for the check only. We spawn without a shell, so scp
-    // would take it literally — but a caller writing '~/.ssh/config' clearly
-    // means the SSH directory, and treating it as a plain directory name would
-    // let the guard be sidestepped by spelling.
-    const expanded = /^~(?=$|[\\/])/.test(localPath)
-      ? join(homedir(), localPath.slice(1))
-      : localPath;
-    const target = realpathish(resolve(expanded));
-    const dir = realpathish(sshDir);
-
-    // macOS and Windows are case-insensitive and realpath does not canonicalise
-    // case there, so compare case-insensitively on those platforms.
-    const norm = (p: string): string => (isCaseSensitiveFs ? p : p.toLowerCase());
-    const t = norm(target);
-    const d = norm(dir);
-
-    if (t === d || t.startsWith(d + sep)) {
+    if (isInSshDirectory(resolveDestination(localPath))) {
       throw new Error(
-        `Invalid localPath: refusing to write inside ${sshDir}. That directory defines ` +
+        `Invalid localPath: refusing to write inside ${join(homedir(), '.ssh')}. That directory defines ` +
         `which hosts may be reached and can make ssh execute commands locally.`
+      );
+    }
+  }
+
+  /**
+   * Reject a download destination that ssh reads as configuration although it
+   * lies outside ~/.ssh: an Include target, or the file ~/.ssh/config links to.
+   * Overwriting one has the same effect as overwriting ~/.ssh/config itself. A
+   * file that does not exist yet counts too if an Include would pick it up.
+   *
+   * If the destination is a directory, the remote side chooses the file name, so
+   * a directory that holds such files, or links to them, is refused as a whole.
+   */
+  async _assertNotSshConfigFile(localPath: string): Promise<void> {
+    const target = resolveDestination(localPath);
+    const patterns = await this.configParser.collectIncludePatterns();
+
+    const files = [this.configParser.configPath, ...patterns.flatMap(listMatches)].map(realpathish);
+    const locations = patterns.map(splitPattern).map(({ directories, name }) => ({
+      directories: new Set(directories.map(realpathish).map(foldPath)),
+      name,
+    }));
+    const protectedFiles = new Set(files.map(foldPath));
+    const isConfigFile = (path: string): boolean =>
+      isInSshDirectory(path)
+      || protectedFiles.has(foldPath(path))
+      || locations.some(({ directories, name }) =>
+        directories.has(foldPath(dirname(path))) && matchesName(basename(path), name));
+
+    if (isConfigFile(target)) {
+      throw new Error(
+        'Invalid localPath: refusing to overwrite a file that the SSH config includes. It defines ' +
+        'which hosts may be reached and can make ssh execute commands locally.'
+      );
+    }
+
+    const entries = readDirectory(target);
+    if (!entries) return;
+    const isConfigDirectory = [
+      ...files.map(file => foldPath(dirname(file))),
+      ...locations.flatMap(({ directories }) => [...directories]),
+    ].includes(foldPath(target));
+    if (isConfigDirectory || entries.some(entry =>
+      entry.isSymbolicLink() && isConfigFile(realpathish(join(target, entry.name))))) {
+      throw new Error(
+        'Invalid localPath: this directory holds SSH config files that the download could ' +
+        'overwrite. Give the full path of the destination file instead.'
       );
     }
   }
@@ -387,7 +416,7 @@ export class SSHClient {
       [`${scpHost(hostAlias)}:${remotePath}`, localPath],
       `Executing: scp ${hostAlias}:${remotePath} ${localPath}\n`,
       `Error downloading file from ${hostAlias}`,
-      // localPath is the destination here: guard the SSH directory against writes.
+      // localPath is the destination here: guard the SSH config against writes.
       true,
     );
   }
@@ -408,6 +437,7 @@ export class SSHClient {
       this._assertLocalPath(localPath);
       if (localPathIsDestination) this._assertNotSshDirectory(localPath);
       await this._assertKnownHostAlias(hostAlias);
+      if (localPathIsDestination) await this._assertNotSshConfigFile(localPath);
       debugLog(logLine);
 
       const passwordEnv = await this.buildSpawnEnv(hostAlias);
@@ -448,6 +478,38 @@ export class SSHClient {
 }
 
 /**
+ * Where a download really ends up: absolute, without '..' and symlinks.
+ *
+ * A leading '~' is expanded for the check only. We spawn without a shell, so scp
+ * would take it literally — but a caller writing '~/.ssh/config' clearly means
+ * the SSH directory, and treating it as a plain directory name would let the
+ * guard be sidestepped by spelling.
+ */
+function resolveDestination(localPath: string): string {
+  return realpathish(/^~(?=$|[\\/])/.test(localPath)
+    ? join(homedir(), localPath.slice(1))
+    : localPath);
+}
+
+/** Whether a resolved path is ~/.ssh or lies inside it. */
+function isInSshDirectory(path: string): boolean {
+  const directory = foldPath(realpathish(join(homedir(), '.ssh')));
+  const folded = foldPath(path);
+  return folded === directory || folded.startsWith(directory + sep);
+}
+
+/** Entries of a directory, or null if the path is not an existing directory. */
+function readDirectory(path: string): Dirent[] | null {
+  try {
+    return readdirSync(path, { withFileTypes: true });
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    throw error;
+  }
+}
+
+/**
  * Resolve a path as far as it exists, so a symlink cannot hide the real target.
  * The final component of a download destination usually does not exist yet, so
  * walk up to the nearest existing ancestor and resolve that.
@@ -473,7 +535,9 @@ function realpathish(p: string): string {
   // filesystem root, which always resolves and would make the loop pointless.
   for (let i = segments.length; i > 1; i--) {
     try {
-      return join(realpathSync(segments.slice(0, i).join(sep)), ...segments.slice(i));
+      // .native also returns the spelling on disk, so `~/.SSH` or a Windows
+      // short name cannot hide the real directory.
+      return join(realpathSync.native(segments.slice(0, i).join(sep)), ...segments.slice(i));
     } catch {
       // This prefix does not exist yet — try a shorter one.
     }
