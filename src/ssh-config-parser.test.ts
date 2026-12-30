@@ -570,6 +570,54 @@ describe('expandIncludePath (existing paths)', () => {
     expect(parser.expandIncludePath(target, '/base/config')).toEqual([target]);
   });
 
+  // Real files on disk, but readFile is mocked, so serve the content per path.
+  const serve = (files: Record<string, string>): void => {
+    readFile.mockImplementation(async (p: unknown) => files[String(p)] ?? '');
+  };
+
+  it('should read every file named on one Include line', async () => {
+    const sub = mkdtempSync(join(dir, 'multi-'));
+    const a = join(sub, 'a.conf');
+    const b = join(sub, 'b with space.conf');
+    writeFileSync(a, '');
+    writeFileSync(b, '');
+    serve({
+      '/base/config': `Include ${a} "${b}"\n`,
+      [a]: 'Host a\n    HostName 1.1.1.1\n',
+      [b]: 'Host b\n    HostName 2.2.2.2\n',
+    });
+
+    const hosts = await parser.processIncludeDirectives('/base/config');
+
+    expect(hosts.map(h => h.alias)).toEqual(['a', 'b']);
+  });
+
+  it('should keep a quoted Include path with a space as one path', async () => {
+    const sub = mkdtempSync(join(dir, 'quoted-'));
+    const b = join(sub, 'b with space.conf');
+    writeFileSync(b, '');
+    serve({
+      '/base/config': `Include "${b}"\n`,
+      [b]: 'Host b\n    HostName 2.2.2.2\n',
+    });
+
+    const hosts = await parser.processIncludeDirectives('/base/config');
+
+    expect(hosts.map(h => h.alias)).toEqual(['b']);
+  });
+
+  it('should accept Host and Include keywords in any case', async () => {
+    const target = join(dir, 'included.conf');
+    serve({
+      '/base/config': `# comment\ninclude ${target}\nhost lower\n    hostname 3.3.3.3\nHOST upper\n    HOSTNAME 4.4.4.4\n`,
+      [target]: 'Host inc\n    HostName 5.5.5.5\n',
+    });
+
+    const hosts = await parser.processIncludeDirectives('/base/config');
+
+    expect(hosts.map(h => h.alias)).toEqual(['inc', 'lower', 'upper']);
+  });
+
   it('should expand a glob pattern to the files it matches', () => {
     // glob patterns are forward-slash based on every platform, including Windows.
     const pattern = `${dir.replace(/\\/g, '/')}/*.conf`;

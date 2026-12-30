@@ -20,6 +20,7 @@ interface ConfigLine {
   param?: string;
   value?: ConfigValue;
   content?: string;
+  quoted?: boolean;
   config?: ConfigLine[];
 }
 
@@ -68,8 +69,9 @@ export class SSHConfigParser {
       const hosts: HostInfo[] = [];
 
       for (const section of config) {
-        if (section.param === 'Include' && section.value) {
-          const includePaths = this.expandIncludePath(configValueToString(section.value), configPath);
+        if (isDirective(section, 'include') && section.value) {
+          const includePaths = includePatterns(section)
+            .flatMap(pattern => this.expandIncludePath(pattern, configPath));
 
           for (const includePath of includePaths) {
             const includeHosts = await this.processIncludeDirectives(includePath, visited);
@@ -135,8 +137,7 @@ export class SSHConfigParser {
 
     for (const section of config) {
       // Include directives are processed separately
-      if (section.param === 'Include') continue;
-      if (section.param !== 'Host') continue;
+      if (!isDirective(section, 'host')) continue;
 
       const aliases = configValueTokens(section.value);
       const [firstAlias] = aliases;
@@ -248,6 +249,23 @@ export class SSHConfigParser {
 
     return allHosts;
   }
+}
+
+/** ssh_config keywords are case-insensitive: `host` and `HOST` mean `Host`. */
+function isDirective(line: ConfigLine, keyword: string): boolean {
+  return line.param?.toLowerCase() === keyword;
+}
+
+/**
+ * One Include line may name several files (`Include a.conf conf.d/*`). ssh-config
+ * hands the rest of the line back as a single string, so split it here. When the
+ * line starts with a quote, the parser has already dropped that quote and the
+ * path boundaries with it, so the value is kept as one path that may hold spaces.
+ */
+function includePatterns(line: ConfigLine): string[] {
+  const value = configValueToString(line.value);
+  if (line.quoted) return [value];
+  return Array.from(value.matchAll(/"([^"]*)"|\S+/g), match => match[1] ?? match[0]);
 }
 
 function errorMessage(error: unknown): string {
