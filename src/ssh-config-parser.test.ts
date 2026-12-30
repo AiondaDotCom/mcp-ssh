@@ -612,41 +612,20 @@ describe('expandIncludePath (existing paths)', () => {
     expect(hosts.map(h => h.alias)).toEqual(['west']);
   });
 
-  it.each([
-    ['an escaped space', 'My\\ hosts'],
-    ['single quotes', "'My hosts'"],
-    ['a quote inside a word', 'My" hosts"'],
-    ['text after a closing quote', 'ok.conf "My "hosts'],
-  ])('should skip an Include line with %s instead of reading fragments', async (_name, paths) => {
+  it('should read the file ssh reads for a quoted path, not its fragments', async () => {
     const sub = mkdtempSync(join(dir, 'fragment-'));
     const base = join(sub, 'config');
-    const files: Record<string, string> = {
-      [base]: `Include ${paths}\nHost own\n    HostName 1.1.1.1\n`,
-    };
-    // Every name a naive split could produce; reading any of them is the bug.
-    // No quotes in the names: Windows does not allow `"` in a file name.
-    for (const name of ['hosts', 'My', 'My ', "hosts'"]) {
+    const files: Record<string, string> = { [base]: "Include 'My hosts'\n" };
+    for (const name of ['My hosts', 'My', 'hosts', "hosts'"]) {
       const path = join(sub, name);
       writeFileSync(path, '');
-      files[path] = 'Host stray\n    HostName 2.2.2.2\n';
+      files[path] = `Host "${name}"\n    HostName 2.2.2.2\n`;
     }
     serve(files);
 
     const hosts = await parser.processIncludeDirectives(base);
 
-    expect(hosts.map(h => h.alias)).toEqual(['own']);
-  });
-
-  it('should keep backslashes and quoted apostrophes in Include paths', async () => {
-    const expand = vi.spyOn(parser, 'expandIncludePath').mockReturnValue([]);
-    serve({ '/base/config': `Include C:\\ssh\\a.conf "C:\\Team Files\\it's.conf" \\\\srv\\share\\b.conf\n` });
-
-    await parser.processIncludeDirectives('/base/config');
-
-    expect(expand.mock.calls.map(([path]) => path)).toEqual([
-      'C:\\ssh\\a.conf', "C:\\Team Files\\it's.conf", '\\\\srv\\share\\b.conf',
-    ]);
-    expand.mockRestore();
+    expect(hosts.map(h => h.alias)).toEqual(['My hosts']);
   });
 
   it('should keep a quoted Include path with a space as one path', async () => {

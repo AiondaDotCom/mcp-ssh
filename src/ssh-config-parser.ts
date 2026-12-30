@@ -12,6 +12,7 @@ import SSHConfig from 'ssh-config';
 import { debugLog, isWindows } from './platform.js';
 import { configValueTokens, configValueToString, hostMatchesAlias } from './config-values.js';
 import type { ConfigValue } from './config-values.js';
+import { topLevelIncludePaths } from './include-lines.js';
 import type { HostInfo } from './types.js';
 
 /** Shape of a parsed ssh-config line, narrowed to what we consume. */
@@ -20,7 +21,6 @@ interface ConfigLine {
   param?: string;
   value?: ConfigValue;
   content?: string;
-  quoted?: boolean;
   config?: ConfigLine[];
 }
 
@@ -68,15 +68,10 @@ export class SSHConfigParser {
       const config = SSHConfig.parse(content) as unknown as ConfigLine[];
       const hosts: HostInfo[] = [];
 
-      for (const section of config) {
-        if (isDirective(section, 'include') && section.value) {
-          const includePaths = includePatterns(section)
-            .flatMap(pattern => this.expandIncludePath(pattern, configPath));
-
-          for (const includePath of includePaths) {
-            const includeHosts = await this.processIncludeDirectives(includePath, visited);
-            hosts.push(...includeHosts);
-          }
+      for (const pattern of topLevelIncludePaths(content)) {
+        for (const includePath of this.expandIncludePath(pattern, configPath)) {
+          const includeHosts = await this.processIncludeDirectives(includePath, visited);
+          hosts.push(...includeHosts);
         }
       }
 
@@ -136,8 +131,8 @@ export class SSHConfigParser {
     let hasPasswords = false;
 
     for (const section of config) {
-      // Include directives are processed separately
-      if (!isDirective(section, 'host')) continue;
+      // Keywords are case-insensitive. Include lines are processed separately.
+      if (section.param?.toLowerCase() !== 'host') continue;
 
       const aliases = configValueTokens(section.value);
       const [firstAlias] = aliases;
@@ -249,38 +244,6 @@ export class SSHConfigParser {
 
     return allHosts;
   }
-}
-
-/** ssh_config keywords are case-insensitive: `host` and `HOST` mean `Host`. */
-function isDirective(line: ConfigLine, keyword: string): boolean {
-  return line.param?.toLowerCase() === keyword;
-}
-
-/**
- * One Include line may name several files (`Include a.conf conf.d/*`). ssh-config
- * hands the rest of the line back as a single string, so split it here. When the
- * line starts with a quote, the parser has already dropped that quote and the
- * path boundaries with it, so the value is kept as one path that may hold spaces.
- * Only space and tab separate paths, as in OpenSSH: `\s` would also split at a
- * no-break space inside a file name and could then read a different file.
- *
- * Escaped spaces, single quotes and quotes inside a word are valid for OpenSSH
- * but not understood here. Such a line is skipped as a whole: its fragments
- * could name unrelated files and add their hosts and passwords to the allowlist.
- */
-function includePatterns(line: ConfigLine): string[] {
-  const value = configValueToString(line.value);
-  if (line.quoted) return [value];
-
-  const patterns: string[] = [];
-  for (const [word, quotedPath] of value.matchAll(/"([^"]*)"(?![^ \t])|[^ \t]+/g)) {
-    if (quotedPath === undefined && /["']|\\$/.test(word)) {
-      debugLog(`Skipping Include line with unsupported quoting or escaping: ${value}\n`);
-      return [];
-    }
-    patterns.push(quotedPath ?? word);
-  }
-  return patterns;
 }
 
 function errorMessage(error: unknown): string {
