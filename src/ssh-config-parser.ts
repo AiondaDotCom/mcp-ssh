@@ -263,11 +263,24 @@ function isDirective(line: ConfigLine, keyword: string): boolean {
  * path boundaries with it, so the value is kept as one path that may hold spaces.
  * Only space and tab separate paths, as in OpenSSH: `\s` would also split at a
  * no-break space inside a file name and could then read a different file.
+ *
+ * Escaped spaces, single quotes and quotes inside a word are valid for OpenSSH
+ * but not understood here. Such a line is skipped as a whole: its fragments
+ * could name unrelated files and add their hosts and passwords to the allowlist.
  */
 function includePatterns(line: ConfigLine): string[] {
   const value = configValueToString(line.value);
   if (line.quoted) return [value];
-  return Array.from(value.matchAll(/"([^"]*)"|[^ \t]+/g), match => match[1] ?? match[0]);
+
+  const patterns: string[] = [];
+  for (const [word, quotedPath] of value.matchAll(/"([^"]*)"(?![^ \t])|[^ \t]+/g)) {
+    if (quotedPath === undefined && /["']|\\$/.test(word)) {
+      debugLog(`Skipping Include line with unsupported quoting or escaping: ${value}\n`);
+      return [];
+    }
+    patterns.push(quotedPath ?? word);
+  }
+  return patterns;
 }
 
 function errorMessage(error: unknown): string {
