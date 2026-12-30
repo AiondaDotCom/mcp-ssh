@@ -8,9 +8,29 @@
  */
 import { debugLog } from './platform.js';
 
-/** Paths of every top-level Include, in file order. */
-export function topLevelIncludePaths(content: string): string[] {
-  const paths: string[] = [];
+/** One Include line and the block it stands in. */
+export interface IncludeLine {
+  paths: string[];
+  /**
+   * After how many Host/Match blocks its hosts belong, to keep them in the order
+   * ssh uses. The first HostName wins, so an Include that comes before the
+   * HostName of its own block goes ahead of that block.
+   */
+  block: number;
+  /**
+   * Host patterns the line applies to: those of the enclosing Host block, or `*`
+   * at the top level and under `Match all`. Empty under any other Match, whose
+   * criteria cannot be evaluated here.
+   */
+  hosts: string[];
+}
+
+/** Every Include line of a file, in file order. */
+export function includeLines(content: string): IncludeLine[] {
+  const includes: IncludeLine[] = [];
+  let block = 0;
+  let hosts = ['*'];
+  let beforeHostName = false;
   for (const line of content.split('\n')) {
     // As in ssh, a keyword is quoted, or followed by a space, tab, CR or `=`.
     // After a quoted keyword, `=` is part of the first argument.
@@ -18,16 +38,39 @@ export function topLevelIncludePaths(content: string): string[] {
     if (!match) continue;
     // One keyword group and the rest take part in every match, so the assertions cannot fail.
     const keyword = (match[1] ?? match[2])!.toLowerCase();
-
-    // From the first block on, an Include belongs to that block and may be conditional.
-    if (keyword === 'host' || keyword === 'match') break;
-    if (keyword !== 'include') continue;
+    if (keyword === 'hostname') beforeHostName = false;
+    if (keyword !== 'include' && keyword !== 'host' && keyword !== 'match') continue;
 
     const args = splitArguments(match[3]!.replace(/[ \t\r\f]+$/, ''));
-    if (args) paths.push(...args);
-    else debugLog(`Skipping invalid Include line: ${line}\n`);
+    if (keyword === 'include') {
+      if (args) includes.push({ paths: args, block: beforeHostName ? block - 1 : block, hosts });
+      else debugLog(`Skipping invalid Include line: ${line}\n`);
+      continue;
+    }
+
+    // ssh-config does not recognise a quoted keyword as a block, so do not count it.
+    beforeHostName = match[2] !== undefined;
+    if (beforeHostName) block++;
+    if (keyword === 'host') hosts = args ?? [];
+    else hosts = args?.length === 1 && args[0]!.toLowerCase() === 'all' ? ['*'] : [];
   }
-  return paths;
+  return includes;
+}
+
+/** ssh's Host matching: `*` and `?` are wildcards, and a matching `!pattern` vetoes the rest. */
+export function matchesHostPatterns(name: string, patterns: string[]): boolean {
+  let matched = false;
+  for (const pattern of patterns) {
+    const negated = pattern.startsWith('!');
+    const source = (negated ? pattern.slice(1) : pattern)
+      .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+      .replace(/\*+/g, '.*')
+      .replace(/\?/g, '.');
+    if (!new RegExp(`^${source}$`, 's').test(name)) continue;
+    if (negated) return false;
+    matched = true;
+  }
+  return matched;
 }
 
 /**

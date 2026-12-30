@@ -211,49 +211,40 @@ Host myserver
 
 #### Include Directive Support
 
-The MCP SSH Agent fully supports SSH `Include` directives to organize your configuration across multiple files. However, there's an important SSH bug to be aware of:
+Hosts can be spread over several files with `Include`. The agent reads these lines the way OpenSSH does:
 
-**⚠️ SSH Include Directive Bug Warning**
+- One line may name several paths. A path that contains spaces needs quotes or `\ `.
+- `~`, `${VARIABLE}` and the wildcards `*`, `?` and `[...]` work. Matching files are read in byte order. `${VARIABLE}` also needs an OpenSSH version that supports it in `Include`.
+- Relative paths start in `~/.ssh`, even inside an included file.
 
-SSH has a configuration parsing bug where `Include` statements **must be placed at the beginning** of your `~/.ssh/config` file to work correctly. If placed at the end, SSH will read them but won't properly apply the included configurations.
+**The position of an `Include` matters.** A `Host` or `Match` block has no end marker: it runs until the next `Host` or `Match` line. An `Include` further down therefore belongs to the block above it and only applies to that block's hosts:
 
-**✅ Correct placement (at the beginning):**
 ```ssh-config
-# ~/.ssh/config
-Include ~/.ssh/config.d/*
-Include ~/.ssh/work-hosts
-
-# Global settings
-ServerAliveInterval 55
-
-# Host definitions
-Host myserver
-    HostName example.com
-```
-
-**❌ Incorrect placement (at the end) - won't work:**
-```ssh-config
-# ~/.ssh/config
-# Global settings
-ServerAliveInterval 55
-
-# Host definitions
 Host myserver
     HostName example.com
 
-# These Include statements won't work properly due to SSH bug:
-Include ~/.ssh/config.d/*
+# Belongs to "Host myserver", despite the missing indentation:
 Include ~/.ssh/work-hosts
 ```
 
-The MCP SSH Agent correctly processes `Include` directives regardless of their placement in the file, so you'll get full host discovery even if SSH itself has issues with your configuration.
+Put `Include` lines at the top of the file so that they apply to every host. If one has to come later, end the previous block with `Match all`:
+
+```ssh-config
+Host myserver
+    HostName example.com
+
+Match all
+Include ~/.ssh/work-hosts
+```
+
+The agent lists a host from an included file only if `ssh` would use its settings for that host. Under a `Match` with any other criteria it cannot tell, so it leaves those hosts out. If several blocks declare the same host, the first `HostName` counts, as in `ssh`.
 
 #### Example ~/.ssh/config
 
 Here's an example SSH configuration file that demonstrates various connection scenarios including Include directives and `@password` annotations for password-based authentication:
 
 ```ssh-config
-# Include directives must be at the beginning due to SSH bug
+# At the top, so that the included files apply to every host
 Include ~/.ssh/config.d/*
 Include ~/.ssh/work-servers
 
@@ -590,7 +581,7 @@ Host staging
 MCP SSH Agent gives an LLM the ability to drive `ssh` and `scp` on your behalf. Before using it, it is important to understand what an attacker who controls the LLM's instructions (for example via **prompt injection** through web pages, e‑mails, repository files, or another MCP server's output) can do:
 
 - **`runRemoteCommand` is full remote code execution on every host you have configured.** If your `~/.ssh/config` contains an entry for `production`, the LLM can run arbitrary commands as that user on that host. This is the tool's purpose, not a bug — but it means you should only configure hosts that you are willing to let the LLM touch, and prefer least-privilege accounts.
-- **`uploadFile` and `downloadFile` give the LLM access to the local filesystem** with the privileges of the user running the MCP server. The LLM can read any file the process can read (including `~/.ssh/id_*`, browser data, source trees, `.env` files) and write to any path it can write to (including `~/.ssh/authorized_keys`). The path arguments are not sandboxed because the tool's contract is "transfer arbitrary files".
+- **`uploadFile` and `downloadFile` give the LLM access to the local filesystem** with the privileges of the user running the MCP server. The LLM can read any file the process can read (including `~/.ssh/id_*`, browser data, source trees, `.env` files) and write to any path it can write to, such as your shell startup files. The path arguments are not sandboxed because the tool's contract is "transfer arbitrary files". One exception: `downloadFile` refuses to write to `~/.ssh` and to files that your SSH config includes, because they decide which hosts may be reached and can make `ssh` run local commands.
 - **The MCP server runs locally over STDIO, but the LLM is not trusted.** STDIO only describes the transport — the *content* of tool arguments is chosen by the model, which can be steered by any untrusted text it ingests during the conversation.
 - **`# @password:` annotations are kept out of the LLM's context**, but they live in `~/.ssh/config` on disk. Anything that gives an attacker arbitrary local file read (see above) also exposes those passwords. The annotation only protects against the LLM seeing the password through the MCP protocol, not against local file disclosure.
 

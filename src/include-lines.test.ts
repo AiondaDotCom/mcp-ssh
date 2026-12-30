@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { splitArguments, topLevelIncludePaths } from './include-lines.js';
+import { includeLines, matchesHostPatterns, splitArguments } from './include-lines.js';
 
 // Expected values match what `ssh -vv -G` reports for the same line (OpenSSH 10.6p1).
 describe('splitArguments', () => {
@@ -38,33 +38,69 @@ describe('splitArguments', () => {
   });
 });
 
-describe('topLevelIncludePaths', () => {
+describe('includeLines', () => {
+  const paths = (content: string): string[] => includeLines(content).flatMap(line => line.paths);
+
   it('should accept every keyword spelling and separator', () => {
     const content = 'Include /a\ninclude\t/b\n  INCLUDE=/c\r\nInclude = /d \t\r\nInclude /e\u00a0';
-    expect(topLevelIncludePaths(content)).toEqual(['/a', '/b', '/c', '/d', '/e\u00a0']);
+    expect(paths(content)).toEqual(['/a', '/b', '/c', '/d', '/e\u00a0']);
   });
 
   it('should treat a carriage return as whitespace, not as a line end', () => {
-    expect(topLevelIncludePaths('\rInclude\r/a\nInclude /b\rInclude /c')).toEqual(['/a', '/b\rInclude', '/c']);
+    expect(paths('\rInclude\r/a\nInclude /b\rInclude /c')).toEqual(['/a', '/b\rInclude', '/c']);
   });
 
   it('should drop a form feed at the end of a line', () => {
-    expect(topLevelIncludePaths('Include /a\f\nInclude /b')).toEqual(['/a', '/b']);
+    expect(paths('Include /a\f\nInclude /b')).toEqual(['/a', '/b']);
   });
 
   it('should accept a quoted keyword but not an unterminated quote', () => {
-    expect(topLevelIncludePaths('"Include" /a\n"include"=/b\n"Include /c\n"Host" x\nInclude /d')).toEqual(['/a', '=/b']);
+    expect(paths('"Include" /a\n"include"=/b\n"Include /c')).toEqual(['/a', '=/b']);
   });
 
   it('should ignore comments, other directives and an Include without a path', () => {
-    expect(topLevelIncludePaths('# Include /a\nUser include\nIncluded /b\nInclude\n\nInclude /c')).toEqual(['/c']);
+    expect(paths('# Include /a\nUser include\nIncluded /b\nInclude\n\nInclude /c')).toEqual(['/c']);
   });
 
   it('should skip an invalid line as a whole and keep the others', () => {
-    expect(topLevelIncludePaths('Include /a "/b\nInclude /c')).toEqual(['/c']);
+    expect(paths('Include /a "/b\nInclude /c')).toEqual(['/c']);
   });
 
-  it.each(['Host x', 'host=x', 'Match all'])('should stop at the first block: %s', block => {
-    expect(topLevelIncludePaths(`Include /a\n${block}\nInclude /b`)).toEqual(['/a']);
+  it.each<[string, string, string[]]>([
+    ['a Host block', 'Host a "b c" !d', ['a', 'b c', '!d']],
+    ['a Host block with other spelling', 'HOST=a # b', ['a']],
+    ['a quoted keyword', '"Host" a', ['a']],
+    ['an invalid Host line', 'Host "a', []],
+    ['Match all', 'match ALL', ['*']],
+    ['another Match', 'Match host a', []],
+    ['an invalid Match line', 'Match "all', []],
+  ])('should report the hosts an Include applies to: %s', (_name, block, hosts) => {
+    const lines = includeLines(`Include /a\n${block}\n  Include /b`);
+    expect(lines.map(line => line.hosts)).toEqual([['*'], hosts]);
+  });
+
+  it('should place an Include before its block until the HostName is set', () => {
+    const content = 'Include /a\nHost x\nInclude /b\nHOSTNAME h\nInclude /c\nMatch all\nInclude /d\n"Host" y\nInclude /e';
+    expect(includeLines(content).map(line => line.block)).toEqual([0, 0, 1, 1, 2]);
+  });
+});
+
+// Verified with `ssh -G` (OpenSSH 10.6p1).
+describe('matchesHostPatterns', () => {
+  it.each<[string, string[], boolean]>([
+    ['web1', ['web1'], true],
+    ['web1', ['db', 'web?'], true],
+    ['web1', ['w*1'], true],
+    ['web1', ['*', '!web1'], false],
+    ['web1', ['!web1', '*'], false],
+    ['web2', ['*', '!web1'], true],
+    ['web1', ['!db'], false],
+    ['web1', ['WEB1'], false],
+    ['web1', ['web'], false],
+    ['web1', ['db,web1'], false],
+    ['aXb', ['a.b'], false],
+    ['web1', [], false],
+  ])('should match %s against %j: %s', (name, patterns, expected) => {
+    expect(matchesHostPatterns(name, patterns)).toBe(expected);
   });
 });

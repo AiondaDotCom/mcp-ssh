@@ -670,6 +670,113 @@ describe('expandIncludePath (existing paths)', () => {
     expect(hosts.map(h => h.alias)).toEqual(['inc', 'lower', 'upper']);
   });
 
+  describe('Includes inside blocks', () => {
+    const inc = (): string => join(dir, 'included.conf');
+    const included = 'Host jump\n    HostName j\nHost x y !z\n    HostName i\n    # @password:included\n';
+    const aliases = async (content: string, files: Record<string, string> = {}): Promise<unknown[]> => {
+      const base = join(dir, 'config');
+      serve({ [base]: content, [inc()]: included, ...files });
+      return (await parser.processIncludeDirectives(base)).map(h => h.aliases);
+    };
+
+    // Expected values verified with `ssh -G`.
+    it.each<[string, string, unknown[]]>([
+      ['Host *', 'Host *', [['jump'], ['x', 'y', '!z']]],
+      ['Match all', 'Match all', [['jump'], ['x', 'y', '!z']]],
+      ['one host', 'Host jump', [['jump']]],
+      ['some aliases of a block', 'Host y', [['y']]],
+      ['a negation', 'Host * !x', [['jump'], ['y', '!z']]],
+      ['only a negated alias left', 'Host * !x !y !jump', []],
+      ['a Match that cannot be evaluated', 'Match host jump', []],
+    ])('should apply them only to the hosts of the block: %s', async (_name, block, expected) => {
+      expect(await aliases(`${block}\n    Include included.conf\n`)).toEqual(expected);
+    });
+
+    it('should keep hosts in file order, so that the first password wins', async () => {
+      const base = join(dir, 'config');
+      serve({
+        [base]: 'Host x\n    HostName own\n    # @password:own\nHost *\n    Include included.conf\nHost last\n    HostName l\n',
+        [inc()]: included,
+      });
+
+      const hosts = await parser.processIncludeDirectives(base);
+
+      expect(hosts.map(h => h.alias)).toEqual(['x', 'jump', 'x', 'last']);
+      expect(hosts[0]?._password).toBe('own');
+    });
+
+    it('should let an Include win over a HostName that comes after it', async () => {
+      const base = join(dir, 'config');
+      serve({
+        [base]: 'Host x\n    Include included.conf\n    HostName own\n    # @password:own\n',
+        [inc()]: included,
+      });
+
+      const hosts = await parser.processIncludeDirectives(base);
+
+      expect(hosts.map(h => h._password)).toEqual(['included', 'own']);
+    });
+
+    it('should read a file again for another block, but list each host once', async () => {
+      expect(await aliases('Host x\n    Include included.conf\nHost y\n    Include included.conf\n')).toEqual([['x'], ['y']]);
+      expect(await aliases('Include included.conf included.conf\n')).toEqual([['jump'], ['x', 'y', '!z']]);
+    });
+
+    it('should apply the conditions of every level', async () => {
+      const outer = join(dir, 'outer');
+      writeFileSync(outer, '');
+      expect(await aliases('Host jump x\n    Include outer\n', {
+        [outer]: 'Host x y\n    Include included.conf\n',
+      })).toEqual([['x']]);
+    });
+  });
+
+  it('should resolve relative paths against the main config at every level, as ssh does', async () => {
+    const sub = mkdtempSync(join(dir, 'relative-'));
+    const nested = join(sub, 'nested.conf');
+    writeFileSync(nested, '');
+    writeFileSync(join(sub, 'included.conf'), '');
+    const base = join(dir, 'config');
+    serve({
+      [base]: `Include "${nested}"\n`,
+      [nested]: 'Include included.conf\n',
+      [join(dir, 'included.conf')]: 'Host right\n    HostName 1.1.1.1\n',
+      [join(sub, 'included.conf')]: 'Host wrong\n    HostName 2.2.2.2\n',
+    });
+
+    const hosts = await parser.processIncludeDirectives(base);
+
+    expect(hosts.map(h => h.alias)).toEqual(['right']);
+  });
+
+  it('should use the first file in byte order when several declare the same host', async () => {
+    const sub = mkdtempSync(join(dir, 'order-'));
+    const base = join(sub, 'config');
+    const files: Record<string, string> = { [base]: 'Include *.conf\n' };
+    for (const name of ['z', 'm', 'a', 'b']) {
+      writeFileSync(join(sub, `${name}.conf`), '');
+      files[join(sub, `${name}.conf`)] = `Host dup\n    HostName from-${name}\n    # @password:pw-${name}\n`;
+    }
+    serve(files);
+
+    const hosts = await parser.processIncludeDirectives(base);
+
+    expect(hosts.map(h => h._password)).toEqual(['pw-a', 'pw-b', 'pw-m', 'pw-z']);
+  });
+
+  it('should stop after a fixed number of files', async () => {
+    const files: Record<string, string> = { '/base/config': 'Include many\n' };
+    for (let i = 0; i < 1100; i++) files[`/base/${i}`] = `Host h${i}\n    HostName h\n`;
+    serve(files);
+    parser.expandIncludePath = () => Object.keys(files).slice(1);
+
+    expect(await parser.processIncludeDirectives('/base/config')).toHaveLength(999);
+  });
+
+  it('should skip an Include path with an unset variable', () => {
+    expect(parser.expandIncludePath('${MCP_SSH_TEST_UNSET}/a', '/base/config')).toEqual([]);
+  });
+
   it('should expand a glob pattern to the files it matches', () => {
     // glob patterns are forward-slash based on every platform, including Windows.
     const pattern = `${dir.replace(/\\/g, '/')}/*.conf`;

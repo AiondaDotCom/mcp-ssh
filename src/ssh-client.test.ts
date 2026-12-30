@@ -3,13 +3,13 @@ import type { MockInstance } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { join, relative, dirname } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
-import { mkdtempSync, symlinkSync, rmSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, rmSync, writeFileSync } from 'node:fs';
 
 // vitest scopes module mocks to the declaring file, so each test file installs
 // its own. test-helpers.ts then sees the mocked copies.
 vi.mock('node:fs', async () => {
   const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
-  return { ...actual, existsSync: vi.fn(actual.existsSync) };
+  return { ...actual, existsSync: vi.fn(actual.existsSync), readdirSync: vi.fn(actual.readdirSync) };
 });
 
 vi.mock('node:fs/promises', async () => {
@@ -1134,8 +1134,8 @@ describe('localPath must not target the SSH configuration directory', () => {
   });
 
   it('should refuse a differently-cased spelling on case-insensitive filesystems', async () => {
-    // realpath does not canonicalise case on macOS/Windows, so a case-sensitive
-    // comparison is bypassable by spelling it .SSH.
+    // ~/.ssh may not exist, and then realpath cannot canonicalise its case. A
+    // case-sensitive comparison would be bypassable by spelling it .SSH.
     const upper = join(homedir(), '.SSH', 'config');
     const expected = process.platform === 'linux';  // case-sensitive FS: a real other dir
 
@@ -1174,6 +1174,176 @@ describe('localPath must not target the SSH configuration directory', () => {
   it('should still allow ordinary destinations', async () => {
     expect(await client.downloadFile('test', '/remote', '/tmp/out.txt')).toBe(true);
     expect(client._execFileAsync).toHaveBeenCalled();
+  });
+});
+
+describe('localPath must not target a config file outside ~/.ssh', () => {
+  // Same chain as above, through a file that ~/.ssh/config includes.
+  let client: TestClient;
+  let dir: string;
+  let config: string;
+
+  /** Uses real files; `config` stands in for ~/.ssh/config. */
+  function setup(target: TestClient, read = readFile): void {
+    target.configParser.configPath = config;
+    target.configParser.knownHostsPath = join(dir, 'known_hosts');
+    target._execFileAsync = createMockExecFileAsync();
+    read.mockImplementation(async (path: unknown) => readFileSync(String(path), 'utf-8'));
+  }
+  const write = (name: string, content = ''): string => {
+    const path = join(dir, name);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, content);
+    return path;
+  };
+  const include = (line: string): string => write('ssh/config', `${line}\nHost test\n    HostName 1.2.3.4\n`);
+  const allowed = (path: string): Promise<boolean> => client.downloadFile('test', '/tmp/payload', path);
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    // Forward slashes, because a backslash is an escape character in a pattern.
+    dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'mcp-ssh-guard-'))).replace(/\\/g, '/');
+    config = join(dir, 'ssh', 'config');
+    mkdirSync(join(dir, 'work'));
+    client = new SSHClient() as unknown as TestClient;
+    setup(client);
+  });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  it.each([
+    ['an existing file', 'Include "@/work/hosts"', 'work/hosts'],
+    ['a file that does not exist yet', 'Include "@/work/new"', 'work/new'],
+    ['a new file matching a wildcard', 'Include "@/work/*.conf"', 'work/new.conf'],
+    ['a file in a directory matching a wildcard', 'Include "@/w*/*.conf"', 'work/new.conf'],
+    ['a file named by a token', 'Include "@/work/%h.conf"', 'work/test.conf'],
+    ['an Include under a Match that is not evaluated', 'Match host x\nInclude "@/work/hosts"', 'work/hosts'],
+    ['a file included by an included file', 'Include "@/work/nested"', 'work/deep'],
+    ['a relative path', 'Include ../work/new', 'work/new'],
+  ])('should refuse %s', async (_name, line, target) => {
+    write('work/hosts');
+    write('work/nested', `Include "${dir}/work/deep"\n`);
+    include(line.replaceAll('@', dir));
+
+    expect(await allowed(join(dir, target))).toBe(false);
+    expect(client._execFileAsync).not.toHaveBeenCalled();
+  });
+
+  it('should allow other files next to a config file', async () => {
+    write('work/hosts');
+    include(`Include "${dir}/work/hosts" "${dir}/work/*.conf" "\${MCP_SSH_TEST_UNSET}/x"`);
+
+    expect(await allowed(join(dir, 'work', 'report.txt'))).toBe(true);
+  });
+
+  it('should refuse a directory in which the remote side could pick a config file', async () => {
+    include(`Include "${dir}/work/hosts"`);
+    mkdirSync(join(dir, 'other'));
+
+    expect(await allowed(join(dir, 'work'))).toBe(false);
+    expect(await allowed(join(dir, 'other'))).toBe(true);
+  });
+
+  it('should see through symlinks in both directions', async () => {
+    const real = write('dotfiles/config', 'Host test\n    HostName 1.2.3.4\n');
+    write('links/plain');
+    try {
+      mkdirSync(join(dir, 'ssh'));
+      symlinkSync(real, config);
+      symlinkSync(real, join(dir, 'links', 'link'));
+    } catch {
+      return; // no symlink privilege (Windows) — nothing to assert
+    }
+
+    expect(await allowed(real)).toBe(false);                              // what the config links to
+    expect(await allowed(join(dir, 'dotfiles'))).toBe(false);
+    expect(await allowed(join(dir, 'links', 'link'))).toBe(false);        // a link to the config
+    expect(await allowed(join(dir, 'links'))).toBe(false);                // a directory holding one
+    expect(await allowed(join(dir, 'links', 'plain'))).toBe(true);
+  });
+
+  it('should recognise a config file by its identity, not only by its path', async () => {
+    const hosts = write('work/hosts');
+    write('other/plain');
+    linkSync(hosts, join(dir, 'other', 'hardlink'));
+    include(`Include "${hosts}"`);
+
+    expect(await allowed(join(dir, 'other', 'hardlink'))).toBe(false);
+    expect(await allowed(join(dir, 'other', 'plain'))).toBe(true);
+  });
+
+  it('should recognise a link into ~/.ssh inside a destination directory', async () => {
+    vi.stubEnv('HOME', join(dir, 'home'));
+    vi.stubEnv('USERPROFILE', join(dir, 'home'));
+    try {
+      include('');
+      const key = write('home/.ssh/authorized_keys');
+      try {
+        symlinkSync(key, join(dir, 'work', 'link'));
+      } catch {
+        return; // no symlink privilege (Windows) — nothing to assert
+      }
+      expect(await allowed(join(dir, 'work'))).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // macOS mounts the data volume a second time; realpath leaves that path as it is.
+  it.runIf(process.platform === 'darwin')('should refuse the second path macOS has to a file', async () => {
+    vi.stubEnv('HOME', join(dir, 'home'));
+    try {
+      include(`Include "${dir}/work/hosts" "${dir}/work/*.conf"`);
+      write('work/hosts');
+      write('home/.ssh/config');
+      const second = `/System/Volumes/Data${dir}`;
+
+      expect(await allowed(join(second, 'home', '.ssh', 'config'))).toBe(false);
+      expect(await allowed(join(second, 'home', '.ssh', 'new'))).toBe(false);
+      expect(await allowed(join(second, 'work', 'hosts'))).toBe(false);
+      expect(await allowed(join(second, 'work', 'new.conf'))).toBe(false);
+      expect(await allowed(join(second, 'work'))).toBe(false);
+      expect(await allowed(join(second, 'work', 'report.txt'))).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('should not block other downloads because of a broken link in the config', async () => {
+    try {
+      symlinkSync(join(dir, 'work', 'b'), join(dir, 'work', 'a'));
+      symlinkSync(join(dir, 'work', 'a'), join(dir, 'work', 'b'));
+    } catch {
+      return; // no symlink privilege (Windows) — nothing to assert
+    }
+    include(`Include "${dir}/work/a"`);
+
+    expect(await allowed(join(dir, 'report.txt'))).toBe(true);
+  });
+
+  it('should refuse a directory it cannot inspect', async () => {
+    include('');
+    vi.mocked(readdirSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    });
+
+    expect(await allowed(join(dir, 'work'))).toBe(false);
+    expect(await allowed(join(dir, 'work'))).toBe(true);
+  });
+
+  it('should ignore an unreadable include', async () => {
+    include(`Include "${dir}/work"`);
+
+    expect(await allowed(join(dir, 'other.txt'))).toBe(true);
+  });
+
+  it('should refuse other spellings where the filesystem ignores them', async () => {
+    include(`Include "${dir}/work/hosts"`);
+    const mod = await loadServerAs('darwin');
+    const mac = new mod.SSHClient() as unknown as TestClient;
+    setup(mac, mod.fs.readFile);
+
+    expect(await mac.downloadFile('test', '/tmp/payload', join(dir, 'work', 'HO\u017fTS'))).toBe(false);
+    expect(await mac.downloadFile('test', '/tmp/payload', join(homedir(), '.\u017fsh', 'config'))).toBe(false);
   });
 });
 
@@ -1292,8 +1462,7 @@ describe('SSH directory guard across filesystem semantics', () => {
   // Both comparison modes must bite on the real directory. Which one is active
   // depends on the platform, so exercise each explicitly rather than relying on
   // whichever host the suite happens to run on. (Case folding is what stops a
-  // '.SSH' spelling on a case-insensitive volume; realpath does not canonicalise
-  // case on macOS, so the comparison has to do it.)
+  // '.SSH' spelling on a case-insensitive volume while ~/.ssh does not exist yet.)
   it.each([
     ['case-sensitive comparison (Linux)', 'linux'],
     ['case-folding comparison (macOS)', 'darwin'],

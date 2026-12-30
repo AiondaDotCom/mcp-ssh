@@ -10,6 +10,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **Hosts under lowercase `host` and `include` keywords are found.** ssh_config keywords are case-insensitive, but only `Host` and `Include` were recognised.
 - **`Include` lines are split the way OpenSSH splits them.** One line may name several paths, with quotes and escaped spaces. A path that contains spaces must now be quoted or escaped, as `ssh` requires; previously it was also read without quotes.
+- **The first matching block wins, as in `ssh`.** Files matched by a wildcard were read in no particular order. If several of them declared the same host, `getHostInfo` could report the wrong one, and its `# @password:` could be sent to a different host.
+- **`Include` inside a `Host` block or under `Match all` is followed**, for the hosts the block applies to. Includes under any other `Match` are still skipped.
+- **`${VARIABLE}` and `[...]` work in `Include` paths.** `{a,b}` and `**` no longer do, because `ssh` does not expand them there.
+- Up to 1000 included files are read instead of 64, and reaching the limit is logged.
+- **Relative `Include` paths in an included file start in `~/.ssh`**, not next to that file.
+
+### Security
+- **`downloadFile` refuses to overwrite SSH config files outside `~/.ssh`.** The guard only covered `~/.ssh` itself, not the files the config includes or links to. Overwriting one could add a `ProxyCommand` that `ssh` runs locally.
+- **The `~/.ssh` guard can no longer be bypassed with another path to the same file**, such as `~/.ſsh` or `/System/Volumes/Data/Users/...` on macOS. It now also compares the files themselves, not only their paths.
+- Updated dependencies with known vulnerabilities, including `cross-spawn`, `proxy-addr` and `@modelcontextprotocol/sdk`.
+
+### Changed
+- README: replaced the claim that OpenSSH has an `Include` bug with an explanation of how blocks work.
 
 ## [1.3.9] - 2026-08-10
 
