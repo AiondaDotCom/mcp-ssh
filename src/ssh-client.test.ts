@@ -3,13 +3,13 @@ import type { MockInstance } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { join, relative, dirname } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, rmSync, writeFileSync } from 'node:fs';
 
 // vitest scopes module mocks to the declaring file, so each test file installs
 // its own. test-helpers.ts then sees the mocked copies.
 vi.mock('node:fs', async () => {
   const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
-  return { ...actual, existsSync: vi.fn(actual.existsSync) };
+  return { ...actual, existsSync: vi.fn(actual.existsSync), readdirSync: vi.fn(actual.readdirSync) };
 });
 
 vi.mock('node:fs/promises', async () => {
@@ -1261,16 +1261,15 @@ describe('localPath must not target a config file outside ~/.ssh', () => {
     expect(await allowed(join(dir, 'links', 'plain'))).toBe(true);
   });
 
-  it.runIf(process.platform !== 'win32' && process.getuid?.() !== 0)(
-    'should refuse a directory it cannot inspect', async () => {
-      include('');
-      const closed = join(dir, 'closed');
-      mkdirSync(closed);
-      chmodSync(closed, 0o300);
-
-      expect(await allowed(closed)).toBe(false);
-      chmodSync(closed, 0o700);
+  it('should refuse a directory it cannot inspect', async () => {
+    include('');
+    vi.mocked(readdirSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
     });
+
+    expect(await allowed(join(dir, 'work'))).toBe(false);
+    expect(await allowed(join(dir, 'work'))).toBe(true);
+  });
 
   it('should ignore an unreadable include', async () => {
     include(`Include "${dir}/work"`);
