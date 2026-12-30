@@ -644,7 +644,7 @@ so it does not carry the test and build toolchain. The build refuses to run if
 
 ```bash
 npm run build:mcpb
-gh release upload v1.3.9 build/mcp-ssh-1.3.9.mcpb
+gh release upload v<version> build/mcp-ssh-<version>.mcpb
 ```
 
 ## Contributing
