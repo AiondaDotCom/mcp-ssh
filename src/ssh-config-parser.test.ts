@@ -576,20 +576,40 @@ describe('expandIncludePath (existing paths)', () => {
   };
 
   it('should read every file named on one Include line', async () => {
+    // Relative paths: the temp directory itself may contain a space.
     const sub = mkdtempSync(join(dir, 'multi-'));
+    const base = join(sub, 'config');
     const a = join(sub, 'a.conf');
     const b = join(sub, 'b with space.conf');
     writeFileSync(a, '');
     writeFileSync(b, '');
     serve({
-      '/base/config': `Include ${a} "${b}"\n`,
+      [base]: 'Include a.conf "b with space.conf"\n',
       [a]: 'Host a\n    HostName 1.1.1.1\n',
       [b]: 'Host b\n    HostName 2.2.2.2\n',
     });
 
-    const hosts = await parser.processIncludeDirectives('/base/config');
+    const hosts = await parser.processIncludeDirectives(base);
 
     expect(hosts.map(h => h.alias)).toEqual(['a', 'b']);
+  });
+
+  it('should not split an Include path at a no-break space', async () => {
+    const sub = mkdtempSync(join(dir, 'nbsp-'));
+    const base = join(sub, 'config');
+    const prefix = join(sub, 'team');
+    const target = join(sub, 'team\u00a0west');
+    writeFileSync(prefix, '');
+    writeFileSync(target, '');
+    serve({
+      [base]: 'Include team\u00a0west\n',
+      [prefix]: 'Host wrong\n    HostName 1.1.1.1\n',
+      [target]: 'Host west\n    HostName 2.2.2.2\n',
+    });
+
+    const hosts = await parser.processIncludeDirectives(base);
+
+    expect(hosts.map(h => h.alias)).toEqual(['west']);
   });
 
   it('should keep a quoted Include path with a space as one path', async () => {
@@ -607,13 +627,14 @@ describe('expandIncludePath (existing paths)', () => {
   });
 
   it('should accept Host and Include keywords in any case', async () => {
+    const base = join(dir, 'config');
     const target = join(dir, 'included.conf');
     serve({
-      '/base/config': `# comment\ninclude ${target}\nhost lower\n    hostname 3.3.3.3\nHOST upper\n    HOSTNAME 4.4.4.4\n`,
+      [base]: `# comment\ninclude included.conf\nhost lower\n    hostname 3.3.3.3\nHOST upper\n    HOSTNAME 4.4.4.4\n`,
       [target]: 'Host inc\n    HostName 5.5.5.5\n',
     });
 
-    const hosts = await parser.processIncludeDirectives('/base/config');
+    const hosts = await parser.processIncludeDirectives(base);
 
     expect(hosts.map(h => h.alias)).toEqual(['inc', 'lower', 'upper']);
   });

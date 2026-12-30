@@ -261,11 +261,13 @@ function isDirective(line: ConfigLine, keyword: string): boolean {
  * hands the rest of the line back as a single string, so split it here. When the
  * line starts with a quote, the parser has already dropped that quote and the
  * path boundaries with it, so the value is kept as one path that may hold spaces.
+ * Only space and tab separate paths, as in OpenSSH: `\s` would also split at a
+ * no-break space inside a file name and could then read a different file.
  */
 function includePatterns(line: ConfigLine): string[] {
   const value = configValueToString(line.value);
   if (line.quoted) return [value];
-  return Array.from(value.matchAll(/"([^"]*)"|\S+/g), match => match[1] ?? match[0]);
+  return Array.from(value.matchAll(/"([^"]*)"|[^ \t]+/g), match => match[1] ?? match[0]);
 }
 
 function errorMessage(error: unknown): string {
