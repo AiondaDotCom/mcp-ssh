@@ -1,7 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, tmpdir, userInfo } from 'node:os';
 import { basename, join, resolve } from 'node:path';
+
+// The order in which a directory lists its files differs between filesystems, so
+// return matches in reverse: only sorting can put them right.
+vi.mock('glob', async () => {
+  const actual = await vi.importActual<typeof import('glob')>('glob');
+  return {
+    ...actual,
+    globSync: (pattern: string, options: object) => actual.globSync(pattern, options).sort().reverse(),
+  };
+});
 
 import { foldPath, listMatches, matchesName, resolveIncludePattern, splitPattern } from './include-paths.js';
 
@@ -34,11 +44,12 @@ describe('resolveIncludePattern', () => {
     ['a percent token', '/a/%h', '/a/%h'],
     ['a relative path', 'conf.d/*', join(resolve('/home/me/.ssh'), 'conf.d', '*')],
     ['a home path', '~/x', `${homedir()}/x`],
+    ['a home path with the user name', `~${userInfo().username}/x`, `${homedir()}/x`],
   ])('should resolve %s', (_name, path, expected) => {
     expect(resolveIncludePattern(path, root)).toBe(expected);
   });
 
-  it.each(['${MCP_SSH_TEST_UNSET}/a', '/a/${MCP_SSH_TEST_DIR'])('should reject %s, as ssh does', path => {
+  it.each(['${MCP_SSH_TEST_UNSET}/a', '/a/${MCP_SSH_TEST_DIR', '~no-such-user/a'])('should not resolve %s', path => {
     expect(resolveIncludePattern(path, root)).toBeNull();
   });
 
@@ -95,6 +106,8 @@ describe('spelling-independent comparison', () => {
     expect(paths.foldPath('/e\u0301')).toBe(paths.foldPath('/\u00c9'));
     expect(paths.foldPath('/a:b./c ')).toBe('/a:b./c ');
     expect(paths.matchesName('A.conf', '[a-c].CONF')).toBe(true);
+    expect(paths.matchesName('Evil.conf', '[!a-z]*.conf')).toBe(true);
+    expect(paths.foldPath('STRA\u1e9eE')).toBe(paths.foldPath('stra\u00dfe'));
   });
 
   it('should ignore trailing dots, spaces and streams on Windows', async () => {

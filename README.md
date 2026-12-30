@@ -237,7 +237,7 @@ Match all
 Include ~/.ssh/work-hosts
 ```
 
-The agent lists a host from an included file only if `ssh` would use its settings for that host. Under a `Match` with any other criteria it cannot tell, so it leaves those hosts out. If several blocks declare the same host, the first one counts, as in `ssh`.
+The agent lists a host from an included file only if `ssh` would use its settings for that host. Under a `Match` with any other criteria it cannot tell, so it leaves those hosts out. If several blocks declare the same host, the first `HostName` counts, as in `ssh`.
 
 #### Example ~/.ssh/config
 

@@ -705,6 +705,18 @@ describe('expandIncludePath (existing paths)', () => {
       expect(hosts[0]?._password).toBe('own');
     });
 
+    it('should let an Include win over a HostName that comes after it', async () => {
+      const base = join(dir, 'config');
+      serve({
+        [base]: 'Host x\n    Include included.conf\n    HostName own\n    # @password:own\n',
+        [inc()]: included,
+      });
+
+      const hosts = await parser.processIncludeDirectives(base);
+
+      expect(hosts.map(h => h._password)).toEqual(['included', 'own']);
+    });
+
     it('should read a file again for another block, but list each host once', async () => {
       expect(await aliases('Host x\n    Include included.conf\nHost y\n    Include included.conf\n')).toEqual([['x'], ['y']]);
       expect(await aliases('Include included.conf included.conf\n')).toEqual([['jump'], ['x', 'y', '!z']]);
@@ -753,16 +765,12 @@ describe('expandIncludePath (existing paths)', () => {
   });
 
   it('should stop after a fixed number of files', async () => {
-    const sub = mkdtempSync(join(dir, 'many-'));
-    const base = join(sub, 'config');
-    const files: Record<string, string> = { [base]: 'Include *.conf\n' };
-    for (let i = 0; i < 70; i++) {
-      writeFileSync(join(sub, `${i}.conf`), '');
-      files[join(sub, `${i}.conf`)] = `Host h${i}\n    HostName h\n`;
-    }
+    const files: Record<string, string> = { '/base/config': 'Include many\n' };
+    for (let i = 0; i < 1100; i++) files[`/base/${i}`] = `Host h${i}\n    HostName h\n`;
     serve(files);
+    parser.expandIncludePath = () => Object.keys(files).slice(1);
 
-    expect(await parser.processIncludeDirectives(base)).toHaveLength(63);
+    expect(await parser.processIncludeDirectives('/base/config')).toHaveLength(999);
   });
 
   it('should skip an Include path with an unset variable', () => {

@@ -2,7 +2,7 @@
  * Turns Include paths into files, following OpenSSH's rules: environment
  * variables, `~`, a fixed base directory and glob(7) wildcards in byte order.
  */
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, resolve, win32 } from 'node:path';
 import { globSync, hasMagic, unescape } from 'glob';
 import { minimatch } from 'minimatch';
@@ -47,7 +47,12 @@ export function resolveIncludePattern(
       token === '%' ? '%' : token === 'd' ? homedir() : '*');
   }
 
-  path = path.replace(/^~(?=[\\/])/, () => homedir());
+  const user = /^~([^\\/]*)(?=[\\/])/.exec(path);
+  if (user) {
+    // ssh also accepts `~name`. Another user's home directory is not known here.
+    if (user[1] && user[1] !== userInfo().username) return null;
+    path = homedir() + path.slice(user[0].length);
+  }
   // Both checks are needed: a Windows drive-letter or UNC path is absolute even
   // when this runs on POSIX. Relative paths start in ~/.ssh, not next to the
   // including file.
@@ -68,7 +73,9 @@ export function splitPattern(pattern: string): { directories: string[]; name: st
 
 /** Whether a file of this name would match, however the filesystem spells it. */
 export function matchesName(name: string, pattern: string): boolean {
-  return minimatch(foldPath(name), foldCase(pattern), { ...GLOB_OPTIONS, dot: true });
+  const options = { ...GLOB_OPTIONS, dot: true };
+  // Unfolded as well: folding `Evil` for `[!a-z]*` would hide a match ssh sees.
+  return minimatch(name, pattern, options) || minimatch(foldPath(name), foldCase(pattern), options);
 }
 
 /**
@@ -84,5 +91,8 @@ export function foldPath(path: string): string {
 }
 
 function foldCase(text: string): string {
-  return isCaseSensitiveFs ? text : text.normalize('NFC').toUpperCase().toLowerCase();
+  if (isCaseSensitiveFs) return text;
+  const folded = text.normalize('NFC').toUpperCase().toLowerCase().normalize('NFC');
+  // One pass is not enough for a few characters: `ẞ` becomes `ß`, and only then `ss`.
+  return folded === text ? folded : foldCase(folded);
 }

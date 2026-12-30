@@ -3,7 +3,7 @@ import type { MockInstance } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { join, relative, dirname } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, rmSync, writeFileSync } from 'node:fs';
 
 // vitest scopes module mocks to the declaring file, so each test file installs
 // its own. test-helpers.ts then sees the mocked copies.
@@ -1259,6 +1259,65 @@ describe('localPath must not target a config file outside ~/.ssh', () => {
     expect(await allowed(join(dir, 'links', 'link'))).toBe(false);        // a link to the config
     expect(await allowed(join(dir, 'links'))).toBe(false);                // a directory holding one
     expect(await allowed(join(dir, 'links', 'plain'))).toBe(true);
+  });
+
+  it('should recognise a config file by its identity, not only by its path', async () => {
+    const hosts = write('work/hosts');
+    write('other/plain');
+    linkSync(hosts, join(dir, 'other', 'hardlink'));
+    include(`Include "${hosts}"`);
+
+    expect(await allowed(join(dir, 'other', 'hardlink'))).toBe(false);
+    expect(await allowed(join(dir, 'other', 'plain'))).toBe(true);
+  });
+
+  it('should recognise a link into ~/.ssh inside a destination directory', async () => {
+    vi.stubEnv('HOME', join(dir, 'home'));
+    vi.stubEnv('USERPROFILE', join(dir, 'home'));
+    try {
+      include('');
+      const key = write('home/.ssh/authorized_keys');
+      try {
+        symlinkSync(key, join(dir, 'work', 'link'));
+      } catch {
+        return; // no symlink privilege (Windows) — nothing to assert
+      }
+      expect(await allowed(join(dir, 'work'))).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // macOS mounts the data volume a second time; realpath leaves that path as it is.
+  it.runIf(process.platform === 'darwin')('should refuse the second path macOS has to a file', async () => {
+    vi.stubEnv('HOME', join(dir, 'home'));
+    try {
+      include(`Include "${dir}/work/hosts" "${dir}/work/*.conf"`);
+      write('work/hosts');
+      write('home/.ssh/config');
+      const second = `/System/Volumes/Data${dir}`;
+
+      expect(await allowed(join(second, 'home', '.ssh', 'config'))).toBe(false);
+      expect(await allowed(join(second, 'home', '.ssh', 'new'))).toBe(false);
+      expect(await allowed(join(second, 'work', 'hosts'))).toBe(false);
+      expect(await allowed(join(second, 'work', 'new.conf'))).toBe(false);
+      expect(await allowed(join(second, 'work'))).toBe(false);
+      expect(await allowed(join(second, 'work', 'report.txt'))).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('should not block other downloads because of a broken link in the config', async () => {
+    try {
+      symlinkSync(join(dir, 'work', 'b'), join(dir, 'work', 'a'));
+      symlinkSync(join(dir, 'work', 'a'), join(dir, 'work', 'b'));
+    } catch {
+      return; // no symlink privilege (Windows) — nothing to assert
+    }
+    include(`Include "${dir}/work/a"`);
+
+    expect(await allowed(join(dir, 'report.txt'))).toBe(true);
   });
 
   it('should refuse a directory it cannot inspect', async () => {

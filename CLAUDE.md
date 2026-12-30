@@ -212,7 +212,7 @@ The LLM driving this MCP server is **not trusted** — its tool arguments can be
 
 - **Local RCE must stay impossible.** `hostAlias`, `command`, `localPath` and `remotePath` must never reach a shell on the local machine. Use `spawn`/`execFile` with `shell: false` and an argv array. Never re-introduce `shell: true`.
 - **`runRemoteCommand` is by-design RCE on the configured remote.** That is the tool's contract; do not try to "sanitize" the `command` argument.
-- **`downloadFile` must not write SSH configuration**: neither `~/.ssh` nor any file the config includes or links to, including files that do not exist yet but would match an `Include`. ssh runs a `ProxyCommand` from there locally. Compare paths with `foldPath()`, never with `toLowerCase()`.
+- **`downloadFile` must not write SSH configuration**: neither `~/.ssh` nor any file the config includes or links to, including files that do not exist yet but would match an `Include`. ssh runs a `ProxyCommand` from there locally. Compare with `identities()` (device and inode as well as the folded path), never by path alone: macOS has several paths to the same file.
 - **`uploadFile`/`downloadFile` give the LLM the local filesystem with the server process's privileges.** The README documents this; users are expected to run mcp-ssh under an unprivileged user or in a sandbox. Path arguments are not sandboxed.
 - **`# @password:` values must never appear in MCP responses** or in any string the LLM can see. Only `passwordAuth: true` is exposed.
 - See README → "Threat Model and Trust Boundaries" for the user-facing version of this.

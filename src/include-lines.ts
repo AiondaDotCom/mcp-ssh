@@ -11,7 +11,11 @@ import { debugLog } from './platform.js';
 /** One Include line and the block it stands in. */
 export interface IncludeLine {
   paths: string[];
-  /** How many Host/Match lines come before it, so hosts can be kept in file order. */
+  /**
+   * After how many Host/Match blocks its hosts belong, to keep them in the order
+   * ssh uses. The first HostName wins, so an Include that comes before the
+   * HostName of its own block goes ahead of that block.
+   */
   block: number;
   /**
    * Host patterns the line applies to: those of the enclosing Host block, or `*`
@@ -26,6 +30,7 @@ export function includeLines(content: string): IncludeLine[] {
   const includes: IncludeLine[] = [];
   let block = 0;
   let hosts = ['*'];
+  let beforeHostName = false;
   for (const line of content.split('\n')) {
     // As in ssh, a keyword is quoted, or followed by a space, tab, CR or `=`.
     // After a quoted keyword, `=` is part of the first argument.
@@ -33,17 +38,19 @@ export function includeLines(content: string): IncludeLine[] {
     if (!match) continue;
     // One keyword group and the rest take part in every match, so the assertions cannot fail.
     const keyword = (match[1] ?? match[2])!.toLowerCase();
+    if (keyword === 'hostname') beforeHostName = false;
     if (keyword !== 'include' && keyword !== 'host' && keyword !== 'match') continue;
 
     const args = splitArguments(match[3]!.replace(/[ \t\r\f]+$/, ''));
     if (keyword === 'include') {
-      if (args) includes.push({ paths: args, block, hosts });
+      if (args) includes.push({ paths: args, block: beforeHostName ? block - 1 : block, hosts });
       else debugLog(`Skipping invalid Include line: ${line}\n`);
       continue;
     }
 
     // ssh-config does not recognise a quoted keyword as a block, so do not count it.
-    if (match[2]) block++;
+    beforeHostName = match[2] !== undefined;
+    if (beforeHostName) block++;
     if (keyword === 'host') hosts = args ?? [];
     else hosts = args?.length === 1 && args[0]!.toLowerCase() === 'all' ? ['*'] : [];
   }

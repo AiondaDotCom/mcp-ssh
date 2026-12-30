@@ -79,9 +79,9 @@ describe('includeLines', () => {
     expect(lines.map(line => line.hosts)).toEqual([['*'], hosts]);
   });
 
-  it('should count the blocks before each line as ssh-config does', () => {
-    const content = 'Include /a\nHost x\nInclude /b\nMatch all\n"Host" y\nInclude /c';
-    expect(includeLines(content).map(line => line.block)).toEqual([0, 1, 2]);
+  it('should place an Include before its block until the HostName is set', () => {
+    const content = 'Include /a\nHost x\nInclude /b\nHOSTNAME h\nInclude /c\nMatch all\nInclude /d\n"Host" y\nInclude /e';
+    expect(includeLines(content).map(line => line.block)).toEqual([0, 0, 1, 1, 2]);
   });
 });
 

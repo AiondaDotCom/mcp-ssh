@@ -12,7 +12,7 @@
 import { spawn as nodeSpawn, execFile } from 'node:child_process';
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { promisify } from 'node:util';
-import { realpathSync, readdirSync, readlinkSync, mkdtempSync, rmSync } from 'node:fs';
+import { realpathSync, readdirSync, readlinkSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import type { Dirent } from 'node:fs';
 import { writeFile, chmod } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
@@ -35,8 +35,8 @@ const execFileAsync = promisify(execFile);
 
 const MAX_OUTPUT_SIZE = 10 * 1024 * 1024; // 10MB limit
 const DEFAULT_TIMEOUT = 30000;
-/** Upper bound when following a symlink chain, so a link loop cannot hang the check. */
-const MAX_SYMLINK_HOPS = 16;
+/** Upper bound when following a symlink chain, so a link loop cannot hang the check. No OS follows more. */
+const MAX_SYMLINK_HOPS = 40;
 const STRICT_HOST_KEY_CHECKING = ['-o', 'StrictHostKeyChecking=accept-new'];
 
 type SpawnFn = (command: string, args: readonly string[], options: SpawnOptions) => ChildProcess;
@@ -165,16 +165,16 @@ export class SSHClient {
     const patterns = await this.configParser.collectIncludePatterns();
 
     const files = [this.configParser.configPath, ...patterns.flatMap(listMatches)].map(realpathish);
+    const protectedFiles = identitySet(files);
     const locations = patterns.map(splitPattern).map(({ directories, name }) => ({
-      directories: new Set(directories.map(realpathish).map(foldPath)),
+      directories: identitySet(directories),
       name,
     }));
-    const protectedFiles = new Set(files.map(foldPath));
     const isConfigFile = (path: string): boolean =>
       isInSshDirectory(path)
-      || protectedFiles.has(foldPath(path))
+      || hasIdentity(protectedFiles, path)
       || locations.some(({ directories, name }) =>
-        directories.has(foldPath(dirname(path))) && matchesName(basename(path), name));
+        hasIdentity(directories, dirname(path)) && matchesName(basename(path), name));
 
     if (isConfigFile(target)) {
       throw new Error(
@@ -185,10 +185,8 @@ export class SSHClient {
 
     const entries = readDirectory(target);
     if (!entries) return;
-    const isConfigDirectory = [
-      ...files.map(file => foldPath(dirname(file))),
-      ...locations.flatMap(({ directories }) => [...directories]),
-    ].includes(foldPath(target));
+    const isConfigDirectory = hasIdentity(identitySet(files.map(file => dirname(file))), target)
+      || locations.some(({ directories }) => hasIdentity(directories, target));
     if (isConfigDirectory || entries.some(entry =>
       entry.isSymbolicLink() && isConfigFile(realpathish(join(target, entry.name))))) {
       throw new Error(
@@ -493,9 +491,36 @@ function resolveDestination(localPath: string): string {
 
 /** Whether a resolved path is ~/.ssh or lies inside it. */
 function isInSshDirectory(path: string): boolean {
-  const directory = foldPath(realpathish(join(homedir(), '.ssh')));
-  const folded = foldPath(path);
-  return folded === directory || folded.startsWith(directory + sep);
+  const directory = identitySet([join(homedir(), '.ssh')]);
+  for (let current = path; ; current = dirname(current)) {
+    if (hasIdentity(directory, current)) return true;
+    if (current === dirname(current)) return false;
+  }
+}
+
+/**
+ * Ways to recognise a file or directory: its resolved path, and device plus
+ * inode if it exists. The path alone is not enough, because the same file can
+ * have several: a hard link, or `/System/Volumes/Data/Users/…` on macOS, which
+ * realpath leaves as it is. The inode alone is not enough for a missing file.
+ */
+function identities(path: string): string[] {
+  const names = [`path:${foldPath(path)}`];
+  try {
+    const { dev, ino } = statSync(path, { bigint: true });
+    names.push(`inode:${dev}:${ino}`);
+  } catch {
+    // Missing or unreachable, for ssh and scp as well: only the path identifies it.
+  }
+  return names;
+}
+
+function identitySet(paths: string[]): Set<string> {
+  return new Set(paths.map(realpathish).flatMap(identities));
+}
+
+function hasIdentity(set: Set<string>, path: string): boolean {
+  return identities(path).some(identity => set.has(identity));
 }
 
 /** Entries of a directory, or null if the path is not an existing directory. */
@@ -535,9 +560,7 @@ function realpathish(p: string): string {
   // filesystem root, which always resolves and would make the loop pointless.
   for (let i = segments.length; i > 1; i--) {
     try {
-      // .native also returns the spelling on disk, so `~/.SSH` or a Windows
-      // short name cannot hide the real directory.
-      return join(realpathSync.native(segments.slice(0, i).join(sep)), ...segments.slice(i));
+      return join(realpathSync(segments.slice(0, i).join(sep)), ...segments.slice(i));
     } catch {
       // This prefix does not exist yet — try a shorter one.
     }

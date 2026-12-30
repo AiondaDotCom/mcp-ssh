@@ -27,7 +27,7 @@ interface ConfigLine {
 const LINE_TYPE_COMMENT = 2;
 
 /** Upper bound on files pulled in through Include, as a guard against pathological nesting. */
-const MAX_INCLUDE_FILES = 64;
+const MAX_INCLUDE_FILES = 1000;
 
 /** State shared by one walk through a config file and everything it includes. */
 interface IncludeWalk {
@@ -72,7 +72,11 @@ export class SSHConfigParser {
     configPath: string,
     walk: IncludeWalk = { root: configPath, active: new Set(), filesRead: 0 },
   ): Promise<HostInfo[]> {
-    if (walk.active.has(configPath) || walk.filesRead >= MAX_INCLUDE_FILES) return [];
+    if (walk.active.has(configPath)) return [];
+    if (walk.filesRead >= MAX_INCLUDE_FILES) {
+      debugLog(`Skipping ${configPath}: more than ${MAX_INCLUDE_FILES} config files\n`);
+      return [];
+    }
     walk.active.add(configPath);
     walk.filesRead++;
     try {
