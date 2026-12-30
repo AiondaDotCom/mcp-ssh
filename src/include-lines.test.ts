@@ -16,6 +16,7 @@ describe('splitArguments', () => {
     ['a backslash before a tab', '/a\\\t/b', ['/a\\', '/b']],
     ['escaped quotes', '\\"/a b\\"', ['"/a', 'b"']],
     ['an escaped quote inside quotes', '"/a\\" b"', ['/a" b']],
+    ['an escaped single quote', "/it\\'s", ["/it's"]],
     ['an escaped backslash', '/a\\\\b', ['/a\\b']],
     ['other backslashes', 'C:\\ssh\\a.conf', ['C:\\ssh\\a.conf']],
     ['a trailing backslash', '/a\\', ['/a\\']],
@@ -41,6 +42,18 @@ describe('topLevelIncludePaths', () => {
   it('should accept every keyword spelling and separator', () => {
     const content = 'Include /a\ninclude\t/b\n  INCLUDE=/c\r\nInclude = /d \t\r\nInclude /e\u00a0';
     expect(topLevelIncludePaths(content)).toEqual(['/a', '/b', '/c', '/d', '/e\u00a0']);
+  });
+
+  it('should treat a carriage return as whitespace, not as a line end', () => {
+    expect(topLevelIncludePaths('\rInclude\r/a\nInclude /b\rInclude /c')).toEqual(['/a', '/b\rInclude', '/c']);
+  });
+
+  it('should drop a form feed at the end of a line', () => {
+    expect(topLevelIncludePaths('Include /a\f\nInclude /b')).toEqual(['/a', '/b']);
+  });
+
+  it('should accept a quoted keyword but not an unterminated quote', () => {
+    expect(topLevelIncludePaths('"Include" /a\n"include"=/b\n"Include /c\n"Host" x\nInclude /d')).toEqual(['/a', '=/b']);
   });
 
   it('should ignore comments, other directives and an Include without a path', () => {

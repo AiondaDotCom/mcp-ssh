@@ -64,7 +64,9 @@ export class SSHConfigParser {
     if (visited.has(configPath) || visited.size >= MAX_INCLUDE_FILES) return [];
     visited.add(configPath);
     try {
-      const content = await readFile(configPath, 'utf-8');
+      // Windows editors may write a byte order mark. ssh-config ignores it, but the
+      // Include scan would miss the first line, so remove it for both.
+      const content = (await readFile(configPath, 'utf-8')).replace(/^\uFEFF/, '');
       const config = SSHConfig.parse(content) as unknown as ConfigLine[];
       const hosts: HostInfo[] = [];
 

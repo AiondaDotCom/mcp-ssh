@@ -642,6 +642,21 @@ describe('expandIncludePath (existing paths)', () => {
     expect(hosts.map(h => h.alias)).toEqual(['b']);
   });
 
+  it.each([
+    ['read an Include on the first line', 'Include inc.conf\nHost own\n    HostName 1.1.1.1\n', ['inc', 'own']],
+    ['not read an Include inside the first block', 'Host own\n    HostName 1.1.1.1\n    Include inc.conf\n', ['own']],
+  ])('should %s of a file with a byte order mark', async (_name, content, expected) => {
+    const sub = mkdtempSync(join(dir, 'bom-'));
+    const base = join(sub, 'config');
+    const target = join(sub, 'inc.conf');
+    writeFileSync(target, '');
+    serve({ [base]: `\uFEFF${content}`, [target]: '\uFEFFHost inc\n    HostName 2.2.2.2\n' });
+
+    const hosts = await parser.processIncludeDirectives(base);
+
+    expect(hosts.map(h => h.alias)).toEqual(expected);
+  });
+
   it('should accept Host and Include keywords in any case', async () => {
     const base = join(dir, 'config');
     const target = join(dir, 'included.conf');

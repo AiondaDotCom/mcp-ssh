@@ -12,16 +12,18 @@ import { debugLog } from './platform.js';
 export function topLevelIncludePaths(content: string): string[] {
   const paths: string[] = [];
   for (const line of content.split('\n')) {
-    const match = /^[ \t\r]*([a-z]+)(?:[ \t\r]*=[ \t\r]*|[ \t\r]+)([^]*)$/i.exec(line);
+    // As in ssh, a keyword is quoted, or followed by a space, tab, CR or `=`.
+    // After a quoted keyword, `=` is part of the first argument.
+    const match = /^[ \t\r]*(?:"([a-z]+)"|([a-z]+)(?:[ \t\r]*=|[ \t\r]))[ \t\r]*([^]*)$/i.exec(line);
     if (!match) continue;
-    // Both groups take part in every match, so the assertions cannot fail.
-    const keyword = match[1]!.toLowerCase();
+    // One keyword group and the rest take part in every match, so the assertions cannot fail.
+    const keyword = (match[1] ?? match[2])!.toLowerCase();
 
     // From the first block on, an Include belongs to that block and may be conditional.
     if (keyword === 'host' || keyword === 'match') break;
     if (keyword !== 'include') continue;
 
-    const args = splitArguments(match[2]!.replace(/[ \t\r\f]+$/, ''));
+    const args = splitArguments(match[3]!.replace(/[ \t\r\f]+$/, ''));
     if (args) paths.push(...args);
     else debugLog(`Skipping invalid Include line: ${line}\n`);
   }
