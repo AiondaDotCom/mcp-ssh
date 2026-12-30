@@ -570,6 +570,106 @@ describe('expandIncludePath (existing paths)', () => {
     expect(parser.expandIncludePath(target, '/base/config')).toEqual([target]);
   });
 
+  // Real files on disk, but readFile is mocked, so serve the content per path.
+  const serve = (files: Record<string, string>): void => {
+    readFile.mockImplementation(async (p: unknown) => files[String(p)] ?? '');
+  };
+
+  it('should read every file named on one Include line', async () => {
+    // Relative paths: the temp directory itself may contain a space.
+    const sub = mkdtempSync(join(dir, 'multi-'));
+    const base = join(sub, 'config');
+    const a = join(sub, 'a.conf');
+    const b = join(sub, 'b with space.conf');
+    writeFileSync(a, '');
+    writeFileSync(b, '');
+    serve({
+      [base]: 'Include a.conf "b with space.conf"\n',
+      [a]: 'Host a\n    HostName 1.1.1.1\n',
+      [b]: 'Host b\n    HostName 2.2.2.2\n',
+    });
+
+    const hosts = await parser.processIncludeDirectives(base);
+
+    expect(hosts.map(h => h.alias)).toEqual(['a', 'b']);
+  });
+
+  it('should not split an Include path at a no-break space', async () => {
+    const sub = mkdtempSync(join(dir, 'nbsp-'));
+    const base = join(sub, 'config');
+    const prefix = join(sub, 'team');
+    const target = join(sub, 'team\u00a0west');
+    writeFileSync(prefix, '');
+    writeFileSync(target, '');
+    serve({
+      [base]: 'Include team\u00a0west\n',
+      [prefix]: 'Host wrong\n    HostName 1.1.1.1\n',
+      [target]: 'Host west\n    HostName 2.2.2.2\n',
+    });
+
+    const hosts = await parser.processIncludeDirectives(base);
+
+    expect(hosts.map(h => h.alias)).toEqual(['west']);
+  });
+
+  it('should read the file ssh reads for a quoted path, not its fragments', async () => {
+    const sub = mkdtempSync(join(dir, 'fragment-'));
+    const base = join(sub, 'config');
+    const files: Record<string, string> = { [base]: "Include 'My hosts'\n" };
+    for (const name of ['My hosts', 'My', 'hosts', "hosts'"]) {
+      const path = join(sub, name);
+      writeFileSync(path, '');
+      files[path] = `Host "${name}"\n    HostName 2.2.2.2\n`;
+    }
+    serve(files);
+
+    const hosts = await parser.processIncludeDirectives(base);
+
+    expect(hosts.map(h => h.alias)).toEqual(['My hosts']);
+  });
+
+  it('should keep a quoted Include path with a space as one path', async () => {
+    const sub = mkdtempSync(join(dir, 'quoted-'));
+    const b = join(sub, 'b with space.conf');
+    writeFileSync(b, '');
+    serve({
+      '/base/config': `Include "${b}"\n`,
+      [b]: 'Host b\n    HostName 2.2.2.2\n',
+    });
+
+    const hosts = await parser.processIncludeDirectives('/base/config');
+
+    expect(hosts.map(h => h.alias)).toEqual(['b']);
+  });
+
+  it.each([
+    ['read an Include on the first line', 'Include inc.conf\nHost own\n    HostName 1.1.1.1\n', ['inc', 'own']],
+    ['not read an Include inside the first block', 'Host own\n    HostName 1.1.1.1\n    Include inc.conf\n', ['own']],
+  ])('should %s of a file with a byte order mark', async (_name, content, expected) => {
+    const sub = mkdtempSync(join(dir, 'bom-'));
+    const base = join(sub, 'config');
+    const target = join(sub, 'inc.conf');
+    writeFileSync(target, '');
+    serve({ [base]: `\uFEFF${content}`, [target]: '\uFEFFHost inc\n    HostName 2.2.2.2\n' });
+
+    const hosts = await parser.processIncludeDirectives(base);
+
+    expect(hosts.map(h => h.alias)).toEqual(expected);
+  });
+
+  it('should accept Host and Include keywords in any case', async () => {
+    const base = join(dir, 'config');
+    const target = join(dir, 'included.conf');
+    serve({
+      [base]: `# comment\ninclude included.conf\nhost lower\n    hostname 3.3.3.3\nHOST upper\n    HOSTNAME 4.4.4.4\n`,
+      [target]: 'Host inc\n    HostName 5.5.5.5\n',
+    });
+
+    const hosts = await parser.processIncludeDirectives(base);
+
+    expect(hosts.map(h => h.alias)).toEqual(['inc', 'lower', 'upper']);
+  });
+
   it('should expand a glob pattern to the files it matches', () => {
     // glob patterns are forward-slash based on every platform, including Windows.
     const pattern = `${dir.replace(/\\/g, '/')}/*.conf`;

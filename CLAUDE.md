@@ -48,6 +48,7 @@ TypeScript under `src/`, compiled to `dist/` by `tsc`. `dist/` is generated and 
 - `src/tools.ts` - Tool schemas (`TOOL_DEFINITIONS`) and `callTool()` dispatch
 - `src/ssh-client.ts` - `SSHClient`: every ssh/scp operation, plus the security assertions
 - `src/ssh-config-parser.ts` - `SSHConfigParser`: host discovery, Includes, permission checks
+- `src/include-lines.ts` - Splits `Include` lines from the raw text by OpenSSH's rules (ssh-config loses the path boundaries)
 - `src/config-values.ts` - ssh-config value normalization (see below) and `hostMatchesAlias()`
 - `src/platform.ts` - `isWindows`, Windows env normalization, `resolveExecutable()`,
   `SSH_BIN`/`SCP_BIN`, `debugLog()`. **Everything with module-load side effects lives here**

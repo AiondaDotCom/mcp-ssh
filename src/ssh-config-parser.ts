@@ -12,6 +12,7 @@ import SSHConfig from 'ssh-config';
 import { debugLog, isWindows } from './platform.js';
 import { configValueTokens, configValueToString, hostMatchesAlias } from './config-values.js';
 import type { ConfigValue } from './config-values.js';
+import { topLevelIncludePaths } from './include-lines.js';
 import type { HostInfo } from './types.js';
 
 /** Shape of a parsed ssh-config line, narrowed to what we consume. */
@@ -63,18 +64,16 @@ export class SSHConfigParser {
     if (visited.has(configPath) || visited.size >= MAX_INCLUDE_FILES) return [];
     visited.add(configPath);
     try {
-      const content = await readFile(configPath, 'utf-8');
+      // Windows editors may write a byte order mark. ssh-config ignores it, but the
+      // Include scan would miss the first line, so remove it for both.
+      const content = (await readFile(configPath, 'utf-8')).replace(/^\uFEFF/, '');
       const config = SSHConfig.parse(content) as unknown as ConfigLine[];
       const hosts: HostInfo[] = [];
 
-      for (const section of config) {
-        if (section.param === 'Include' && section.value) {
-          const includePaths = this.expandIncludePath(configValueToString(section.value), configPath);
-
-          for (const includePath of includePaths) {
-            const includeHosts = await this.processIncludeDirectives(includePath, visited);
-            hosts.push(...includeHosts);
-          }
+      for (const pattern of topLevelIncludePaths(content)) {
+        for (const includePath of this.expandIncludePath(pattern, configPath)) {
+          const includeHosts = await this.processIncludeDirectives(includePath, visited);
+          hosts.push(...includeHosts);
         }
       }
 
@@ -134,9 +133,8 @@ export class SSHConfigParser {
     let hasPasswords = false;
 
     for (const section of config) {
-      // Include directives are processed separately
-      if (section.param === 'Include') continue;
-      if (section.param !== 'Host') continue;
+      // Keywords are case-insensitive. Include lines are processed separately.
+      if (section.param?.toLowerCase() !== 'host') continue;
 
       const aliases = configValueTokens(section.value);
       const [firstAlias] = aliases;

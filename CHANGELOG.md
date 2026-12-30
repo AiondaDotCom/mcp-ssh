@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Hosts under lowercase `host` and `include` keywords are found.** ssh_config keywords are case-insensitive, but only `Host` and `Include` were recognised.
+- **`Include` lines are split the way OpenSSH splits them.** One line may name several paths, with quotes and escaped spaces. A path that contains spaces must now be quoted or escaped, as `ssh` requires; previously it was also read without quotes.
+
 ## [1.3.9] - 2026-08-10
 
 ### Changed
